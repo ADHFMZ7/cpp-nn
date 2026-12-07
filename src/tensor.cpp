@@ -1,51 +1,46 @@
 #include "tensor.h"
+#include "util.h"
+#include "ops.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <numeric>
 #include <random>
 #include <iostream>
-#include <ranges>
 #include <sstream>
 #include <utility>
 
-namespace {
-
-std::string shape_to_string(const Tensor::Shape& shape);
-Tensor::Shape contiguous_strides(const Tensor::Shape& shape);
-Tensor::Shape broadcast_shape(const Tensor::Shape& lhs, const Tensor::Shape& rhs);
-void next_index(Tensor::Shape& ix, const Tensor::Shape& shape);
-
-} // namespace
-
 
 Tensor::Tensor()
+    : Tensor {Shape {0}, 0.0}
 {}
 
-Tensor::Tensor(const Shape& shape, double value)
-    : Tensor {shape, std::make_shared<Storage>(numel(shape) * sizeof(double), Device::CPU)}
+Tensor::Tensor(const Shape& shape, double value, DType dtype)
+    : Tensor {shape, std::make_shared<Storage>(numel(shape) * itemsize(dtype), Device::CPU), dtype}
 {
-    std::fill_n(data(), size(), value);
+    std::fill_n(data(), size(), static_cast<float>(value));
 }
 
-Tensor::Tensor(const Shape& shape, const std::vector<double>& values)
-    : Tensor {shape, std::make_shared<Storage>(numel(shape) * sizeof(double), Device::CPU)}
+Tensor::Tensor(const Shape& shape, const std::vector<double>& values, DType dtype)
+    : Tensor {shape, std::make_shared<Storage>(numel(shape) * itemsize(dtype), Device::CPU), dtype}
 {
     if (values.size() != size()) {
         throw std::invalid_argument("Data size does not match shape");
     }
 
-    std::copy(values.begin(), values.end(), data());
+    std::transform(values.begin(), values.end(), data(), [](double v) { return static_cast<float>(v); });
 }
 
-Tensor::Tensor(const Shape& shape, std::shared_ptr<Storage> storage, size_t offset)
-    : Tensor {shape, contiguous_strides(shape), std::move(storage), offset}
+Tensor::Tensor(const Shape& shape, std::shared_ptr<Storage> storage, DType dtype, size_t offset)
+    : Tensor {shape, contiguous_strides(shape), std::move(storage), dtype, offset}
 {}
 
-Tensor::Tensor(const Shape& shape, const Shape& stride, std::shared_ptr<Storage> storage, size_t offset)
+Tensor::Tensor(const Shape& shape, const Shape& stride, std::shared_ptr<Storage> storage, DType dtype, size_t offset)
     : offset_ {offset}
     , shape_ {shape}
     , stride_ {stride}
+    , dtype_ {dtype}
     , storage_ {std::move(storage)}
 {
     if (stride_.size() != shape_.size()) {
@@ -63,22 +58,22 @@ Tensor::Tensor(const Shape& shape, const Shape& stride, std::shared_ptr<Storage>
         last += (shape_[d] - 1) * stride_[d];
     }
 
-    if (last >= storage_->nbytes() / sizeof(double)) {
+    if (last >= storage_->nbytes() / itemsize(dtype_)) {
         throw std::out_of_range("Strided view exceeds storage");
     }
 }
 
-Tensor Tensor::zeros(const Tensor::Shape& shape) {
-    return Tensor(shape, 0.0);
+Tensor Tensor::zeros(const Tensor::Shape& shape, DType dtype) {
+    return Tensor(shape, 0.0, dtype);
 }
 
-Tensor Tensor::ones(const Tensor::Shape& shape) {
-    return Tensor(shape, 1.0);
+Tensor Tensor::ones(const Tensor::Shape& shape, DType dtype) {
+    return Tensor(shape, 1.0, dtype);
 }
 
-Tensor Tensor::randn(const Tensor::Shape& shape) {
+Tensor Tensor::randn(const Tensor::Shape& shape, DType dtype) {
 
-    Tensor tensor{shape, 0.0};
+    Tensor tensor{shape, 0.0, dtype};
 
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -95,19 +90,29 @@ Tensor Tensor::randn(const Tensor::Shape& shape) {
 
 const Tensor::Shape& Tensor::shape() const { return shape_; }
 
+const Tensor::Shape& Tensor::strides() const { return stride_; }
+
 size_t Tensor::ndim() const { return shape_.size(); }
 
 size_t Tensor::size() const { return numel(shape_); }
 
 bool Tensor::is_contiguous() const { return stride_ == contiguous_strides(shape_); }
 
+Device Tensor::device() const { return storage_->device(); }
+
+DType Tensor::dtype() const { return dtype_; }
+
 // bool requires_grad() const;
 // void set_requires_grad(bool enabled);
 
 
 
-double* Tensor::data() { return reinterpret_cast<double*>(storage_->data()) + offset_; }
-const double* Tensor::data() const { return reinterpret_cast<const double*>(storage_->data()) + offset_; }
+// offset_ counts elements, so scale it to bytes
+std::byte* Tensor::raw_data() { return storage_->data() + offset_ * itemsize(dtype_); }
+const std::byte* Tensor::raw_data() const { return storage_->data() + offset_ * itemsize(dtype_); }
+
+float* Tensor::data() { return reinterpret_cast<float*>(raw_data()); }
+const float* Tensor::data() const { return reinterpret_cast<const float*>(raw_data()); }
 
 size_t Tensor::offset_of(std::span<const size_t> ix) const {
 
@@ -131,7 +136,7 @@ double Tensor::item() const {
 // Copies
 Tensor Tensor::clone() const {
 
-    Tensor tensor {shape_, 0.0};
+    Tensor tensor {shape_, 0.0, dtype_};
     const Shape strides = contiguous_strides(shape_);
 
     for (size_t flat_ix = 0; flat_ix < size(); ++flat_ix) {
@@ -145,40 +150,6 @@ Tensor Tensor::contiguous() const {
     return is_contiguous() ? *this : clone();
 }
 
-
-// Elementwise helpers: both write into a fresh tensor, so inputs are never modified
-template <class Op>
-Tensor Tensor::unary_op(Op op) const {
-
-    const Tensor src = contiguous();
-    Tensor tensor {shape_, 0.0};
-
-    for (size_t ix = 0; ix < size(); ++ix) {
-        tensor.data()[ix] = op(src.data()[ix]);
-    }
-
-    return tensor;
-}
-
-template <class Op>
-Tensor Tensor::binary_op(const Tensor& other, Op op, const std::string& name) const {
-
-    const Shape out_shape = broadcast_shape(shape_, other.shape_);
-    const Tensor lhs = expand(out_shape);
-    const Tensor rhs = other.expand(out_shape);
-
-    Tensor tensor {out_shape, 0.0};
-    Shape ix(out_shape.size(), 0);
-
-    for (size_t k = 0; k < tensor.size(); ++k) {
-        tensor.data()[k] = op(lhs[ix], rhs[ix]);
-        next_index(ix, out_shape);
-    }
-
-    return tensor;
-}
-
-
 // Tensor ops
 Tensor Tensor::reshape(const Shape& new_shape) const {
 
@@ -189,7 +160,7 @@ Tensor Tensor::reshape(const Shape& new_shape) const {
     // Only a contiguous layout can be reinterpreted in place
     const Tensor src = contiguous();
 
-    return Tensor {new_shape, src.storage_, src.offset_};
+    return Tensor {new_shape, src.storage_, dtype_, src.offset_};
 }
 
 Tensor Tensor::expand(const Shape& new_shape) const {
@@ -239,7 +210,7 @@ Tensor Tensor::slice(size_t dim, size_t start, size_t end, size_t step) {
     
     size_t new_offset = offset_ + start * stride_[dim];
 
-    return Tensor {new_shape, new_stride, storage_, new_offset};
+    return Tensor {new_shape, new_stride, storage_, dtype_, new_offset};
 }
 
 Tensor Tensor::sum(int axis) const {
@@ -249,7 +220,7 @@ Tensor Tensor::sum(int axis) const {
     Tensor::Shape new_shape {shape_};
     new_shape[ax] = 1;
 
-    Tensor tensor {new_shape, 0.0};
+    Tensor tensor {new_shape, 0.0, dtype_};
     const Shape strides = contiguous_strides(shape_);
 
     for (size_t flat_ix = 0; flat_ix < size(); ++flat_ix) {
@@ -273,30 +244,32 @@ Tensor Tensor::mean(int axis) const {
 }
 
 Tensor Tensor::relu() const {
-    return unary_op([](double x) { return std::max(x, 0.0); });
+    return unary_op(UnaryOp::RELU, *this);
 }
 
 
 // Arithmetic
 Tensor Tensor::operator+(const Tensor& other) const {
-    return binary_op(other, std::plus<>{}, "add");
+    return binary_op(BinaryOp::ADD, *this, other);
 }
 
 Tensor Tensor::operator-(const Tensor& other) const {
-    return binary_op(other, std::minus<>{}, "subtract");
+    return binary_op(BinaryOp::SUB, *this, other);
 }
 
 Tensor Tensor::operator*(const Tensor& other) const {
-    return binary_op(other, std::multiplies<>{}, "multiply");
+    return binary_op(BinaryOp::MUL, *this, other);
 }
 
 Tensor Tensor::operator/(const Tensor& other) const {
     // TODO: Check for div by zero
-    return binary_op(other, std::divides<>{}, "divide");
+    return binary_op(BinaryOp::DIV, *this, other);
 }
 
+// The scalar becomes a 0-d tensor that broadcasts against *this (stride 0, nothing copied),
+// so it reuses the binary MUL kernel instead of needing its own
 Tensor Tensor::operator*(double scalar) const {
-    return unary_op([scalar](double x) { return x * scalar; });
+    return binary_op(BinaryOp::MUL, *this, Tensor {Shape {}, scalar, dtype_});
 }
 
 Tensor Tensor::matmul(const Tensor& other) const {
@@ -318,7 +291,7 @@ Tensor Tensor::matmul(const Tensor& other) const {
         throw std::invalid_argument("Incompatible tensor shapes: cannot multiply " + shape_to_string(shape_) + " with " + shape_to_string(other.shape()));
     }
 
-    Tensor result {{n, m}, 0.0};
+    Tensor result {{n, m}, 0.0, dtype_};
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = 0; j < m; ++j) {
             for (size_t p = 0; p < k; ++p) {
@@ -339,47 +312,51 @@ Tensor Tensor::matmul(const Tensor& other) const {
     return result.reshape(out_shape.empty() ? Shape {1} : out_shape);
 }
 
-void Tensor::print() const {
-    if (shape_.empty()) {
-        std::cout << "[]" << std::endl;
+namespace {
+
+// Prints a contiguous buffer as nested brackets, advancing `values` as elements are consumed
+void print_nested(std::ostream& out, const float*& values, const Tensor::Shape& shape, size_t dim, size_t indent) {
+
+    const std::string pad(indent, ' ');
+
+    if (dim + 1 == shape.size()) {
+        out << pad << '[';
+        for (size_t i = 0; i < shape[dim]; ++i) {
+            if (i != 0) {
+                out << ", ";
+            }
+            out << *values++;
+        }
+        out << ']';
         return;
     }
+
+    out << pad << "[\n";
+    for (size_t i = 0; i < shape[dim]; ++i) {
+        print_nested(out, values, shape, dim + 1, indent + 2);
+        if (i + 1 != shape[dim]) {
+            out << ',';
+        }
+        out << '\n';
+    }
+    out << pad << ']';
+}
+
+} // namespace
+
+void Tensor::print() const {
 
     const Tensor src = contiguous();
-    const double* values = src.data();
+    const float* values = src.data();
 
-    if (shape_.size() == 1) {
-        std::cout << "[";
-        for (size_t i = 0; i < shape_[0]; ++i) {
-            if (i != 0) {
-                std::cout << ", ";
-            }
-            std::cout << values[i];
-        }
-        std::cout << "]" << std::endl;
+    // 0-d tensor: a single scalar
+    if (shape_.empty()) {
+        std::cout << values[0] << std::endl;
         return;
     }
 
-    size_t rows = shape_[0];
-    size_t cols = shape_[1];
-
-    std::cout << "[" << std::endl;
-    for (size_t r = 0; r < rows; ++r) {
-        std::cout << "  [";
-        for (size_t c = 0; c < cols; ++c) {
-            size_t idx = r * cols + c;
-            if (c != 0) {
-                std::cout << ", ";
-            }
-            std::cout << values[idx];
-        }
-        std::cout << "]";
-        if (r + 1 != rows) {
-            std::cout << ",";
-        }
-        std::cout << std::endl;
-    }
-    std::cout << "]" << std::endl;
+    print_nested(std::cout, values, shape_, 0, 0);
+    std::cout << std::endl;
 }
 
 
@@ -427,52 +404,3 @@ size_t numel(const Tensor::Shape& shape) {
     return std::accumulate(shape.begin(), shape.end(), size_t {1}, std::multiplies<size_t>());
 }
 
-namespace {
-
-std::string shape_to_string(const Tensor::Shape& shape) {
-    std::ostringstream oss;
-    oss << shape;
-    return oss.str();
-}
-
-Tensor::Shape contiguous_strides(const Tensor::Shape& shape) {
-
-    Tensor::Shape strides;
-    size_t temp = numel(shape);
-
-    for (const size_t& dim : shape) {
-        temp /= dim;
-        strides.push_back(temp);
-    }
-
-    return strides;
-}
-
-Tensor::Shape broadcast_shape(const Tensor::Shape& lhs, const Tensor::Shape& rhs) {
-
-    Tensor::Shape out (std::max(lhs.size(), rhs.size()), 1);
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const size_t da = i < lhs.size() ? lhs[lhs.size() - 1 - i] : 1;
-        const size_t db = i < rhs.size() ? rhs[rhs.size() - 1 - i] : 1;
-
-        if (da != db && da != 1 && db != 1) {
-            throw std::invalid_argument("Cannot broadcast " + shape_to_string(lhs) + " with " + shape_to_string(rhs));
-        }
-
-        out[out.size() - 1 - i] = std::max(da, db);
-    }
-
-    return out;
-}
-
-void next_index(Tensor::Shape& ix, const Tensor::Shape& shape) {
-    for (size_t d = shape.size(); d-- > 0;) {   // walk dims from last to first
-        if (++ix[d] < shape[d]) {               // bump this dim; still in range?
-            return;                             //   yes → done
-        }
-        ix[d] = 0;                              //   no → wrap to 0, carry into the next dim left
-    }
-}
-
-} // namespace

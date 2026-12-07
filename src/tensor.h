@@ -1,6 +1,7 @@
 #pragma once
 
 #include "storage.h"
+#include "dtype.h"
 
 #include <concepts>
 #include <vector>
@@ -18,28 +19,37 @@ public:
 
     // Constructors
     Tensor();
-    Tensor(const Shape& shape, double value);
-    Tensor(const Shape& shape, const std::vector<double>& values);
+    Tensor(const Shape& shape, double value, DType dtype = DType::F32);
+    Tensor(const Shape& shape, const std::vector<double>& values, DType dtype = DType::F32);
 
-    // Wraps existing storage without copying (views share the same buffer)
-    Tensor(const Shape& shape, std::shared_ptr<Storage> storage, size_t offset = 0);
+    // Wraps existing storage without copying (views share the same buffer).
+    // Storage is untyped bytes, so the caller says how to interpret it; offset is in elements
+    Tensor(const Shape& shape, std::shared_ptr<Storage> storage, DType dtype, size_t offset = 0);
 
     // Factory helpers
-    static Tensor zeros(const Shape& shape);
-    static Tensor ones(const Shape& shape);
-    static Tensor randn(const Shape& shape);
+    static Tensor zeros(const Shape& shape, DType dtype = DType::F32);
+    static Tensor ones(const Shape& shape, DType dtype = DType::F32);
+    static Tensor randn(const Shape& shape, DType dtype = DType::F32);
 
     // Metadata
     const Shape& shape() const;
+    const Shape& strides() const;   // in elements, 0 for broadcast dims
     size_t ndim() const;
     size_t size() const;
     bool is_contiguous() const;
+    Device device() const;
+    DType dtype() const;
     // bool requires_grad() const;
     // void set_requires_grad(bool enabled);
 
     // Raw data, already offset to this tensor's first element
-    double *data();
-    const double* data() const;
+    std::byte* raw_data();
+    const std::byte* raw_data() const;
+
+    // Typed pointer to this tensor's first element.
+    // TODO: Only F32 exists for now; becomes data_ptr<T>() checked against dtype_ when more are added
+    float* data();
+    const float* data() const;
 
     double item() const;
 
@@ -90,20 +100,15 @@ private:
     size_t offset_ = 0;
     Shape shape_;
     Shape stride_;
+    DType dtype_ = DType::F32;
 
     // Shared pointer allows for sharing data between tensors (e.g., views, slices)
     std::shared_ptr<Storage> storage_;
 
     // Arbitrary strided view; checks that every element stays inside the storage
-    Tensor(const Shape& shape, const Shape& stride, std::shared_ptr<Storage> storage, size_t offset = 0);
+    Tensor(const Shape& shape, const Shape& stride, std::shared_ptr<Storage> storage, DType dtype, size_t offset = 0);
 
     size_t offset_of(std::span<const size_t> ix) const;
-
-    template <class Op>
-    Tensor unary_op(Op op) const;
-
-    template <class Op>
-    Tensor binary_op(const Tensor& other, Op op, const std::string& name) const;
 
     // bool requires_grad_ = false;
     // std::shared_ptr<Tensor> grad_;

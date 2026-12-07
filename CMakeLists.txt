@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(cpp_nn LANGUAGES CXX)
 
+# Writes build/compile_commands.json so editors (clangd, VS Code) see the same flags and include paths
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 include(FetchContent)
 
 find_package(nlohmann_json 3.11.3 QUIET)
@@ -19,6 +22,9 @@ add_executable(cpp-nn
     src/storage.cpp
     src/tensor.cpp
     src/util.cpp
+    src/ops.cpp
+    src/kernels/cpu/unary.cpp
+    src/kernels/cpu/binary.cpp
 )
 
 target_compile_features(cpp-nn PRIVATE cxx_std_23)
