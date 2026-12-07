@@ -266,10 +266,46 @@ Tensor Tensor::operator/(const Tensor& other) const {
     return binary_op(BinaryOp::DIV, *this, other);
 }
 
-// The scalar becomes a 0-d tensor that broadcasts against *this (stride 0, nothing copied),
-// so it reuses the binary MUL kernel instead of needing its own
+// Scalar ops: the scalar becomes a 0-d tensor of the same dtype, which broadcasts against the
+// other operand (stride 0, nothing copied), so they reuse the binary kernels instead of needing their own
+namespace {
+
+Tensor scalar_tensor(double scalar, DType dtype) {
+    return Tensor {Tensor::Shape {}, scalar, dtype};
+}
+
+} // namespace
+
+Tensor Tensor::operator+(double scalar) const {
+    return binary_op(BinaryOp::ADD, *this, scalar_tensor(scalar, dtype_));
+}
+
+Tensor Tensor::operator-(double scalar) const {
+    return binary_op(BinaryOp::SUB, *this, scalar_tensor(scalar, dtype_));
+}
+
 Tensor Tensor::operator*(double scalar) const {
-    return binary_op(BinaryOp::MUL, *this, Tensor {Shape {}, scalar, dtype_});
+    return binary_op(BinaryOp::MUL, *this, scalar_tensor(scalar, dtype_));
+}
+
+Tensor Tensor::operator/(double scalar) const {
+    return binary_op(BinaryOp::DIV, *this, scalar_tensor(scalar, dtype_));
+}
+
+Tensor operator+(double scalar, const Tensor& tensor) {
+    return binary_op(BinaryOp::ADD, scalar_tensor(scalar, tensor.dtype()), tensor);
+}
+
+Tensor operator-(double scalar, const Tensor& tensor) {
+    return binary_op(BinaryOp::SUB, scalar_tensor(scalar, tensor.dtype()), tensor);
+}
+
+Tensor operator*(double scalar, const Tensor& tensor) {
+    return binary_op(BinaryOp::MUL, scalar_tensor(scalar, tensor.dtype()), tensor);
+}
+
+Tensor operator/(double scalar, const Tensor& tensor) {
+    return binary_op(BinaryOp::DIV, scalar_tensor(scalar, tensor.dtype()), tensor);
 }
 
 Tensor Tensor::matmul(const Tensor& other) const {

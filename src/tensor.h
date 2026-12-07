@@ -86,7 +86,13 @@ public:
     Tensor operator-(const Tensor& other) const;
     Tensor operator*(const Tensor& other) const;
     Tensor operator/(const Tensor& other) const;
+
+    // Tensor op scalar (scalar op Tensor is below the class)
+    Tensor operator+(double scalar) const;
+    Tensor operator-(double scalar) const;
     Tensor operator*(double scalar) const;
+    Tensor operator/(double scalar) const;
+
     Tensor matmul(const Tensor& other) const;
 
     // Autograd
@@ -118,6 +124,12 @@ private:
 
 std::ostream& operator<<(std::ostream& out, const Tensor::Shape& shape);
 
+
+// Scalar op Tensor. Order matters for - and /: 1.0 - t is SUB(1.0, t)
+Tensor operator+(double scalar, const Tensor& tensor);
+Tensor operator-(double scalar, const Tensor& tensor);
+Tensor operator*(double scalar, const Tensor& tensor);
+Tensor operator/(double scalar, const Tensor& tensor);
 
 size_t numel(const Tensor::Shape& shape);
 
